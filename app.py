@@ -180,6 +180,7 @@ CHART_HTML = r"""<!doctype html>
     <button class="btn tf" data-tf="60" onclick="switchTF('60')">H1</button>
     <div class="spacer"></div>
     <button class="btn tog on" id="btnEma" onclick="toggleEMA()">✓ EMA 9/21</button>
+    <button class="btn tog on" id="btnInd" onclick="toggleInd()">✓ AUTOBOT PRIME</button>
     <button class="btn tog on" id="btnLvl" onclick="toggleLevels()">✓ ENTRY / SL / TP</button>
   </div>
 
@@ -196,12 +197,14 @@ const TF_MAP = {'1':'1m','3':'3m','5':'5m','15':'15m','60':'1h'};
 let curTF = '3';
 let curSource = 'none';
 let showEMA = true;
+let showInd = true;
 let showLevels = true;
 let ws = null;
 let mt5Timer = null;
 let lastCandles = [];
 let priceLines = [];
 let latestSignal = null;
+let extSignal = null;
 
 const chart = LightweightCharts.createChart(document.getElementById('chart'), {
   layout: { background: { color: '#0b0d12' }, textColor: '#cbd5e1', fontSize: 11 },
@@ -237,12 +240,111 @@ function calcEMA(bars, p){
     return { time: b.time, value: Number(e.toFixed(2)) };
   });
 }
+function calcDMI(bars, len, sm){
+  const aL = 1 / Math.max(len, 1);
+  const aS = 1 / Math.max(sm, 1);
+  let rTr = 0, rP = 0, rM = 0, rDx = 0;
+  const out = bars.map(() => ({ pI: 0, mI: 0, adx: 0 }));
+  for(let i = 1; i < bars.length; i++){
+    const upM = bars[i].high - bars[i-1].high;
+    const dnM = bars[i-1].low - bars[i].low;
+    const pdm = (upM > dnM && upM > 0) ? upM : 0;
+    const mdm = (dnM > upM && dnM > 0) ? dnM : 0;
+    const tr = Math.max(bars[i].high - bars[i].low, Math.abs(bars[i].high - bars[i-1].close), Math.abs(bars[i].low - bars[i-1].close));
+    if(i === 1){ rTr = tr; rP = pdm; rM = mdm; }
+    else { rTr = aL*tr + (1-aL)*rTr; rP = aL*pdm + (1-aL)*rP; rM = aL*mdm + (1-aL)*rM; }
+    const pI = rTr > 0 ? 100 * rP / rTr : 0;
+    const mI = rTr > 0 ? 100 * rM / rTr : 0;
+    const dx = 100 * Math.abs(pI - mI) / ((pI + mI) === 0 ? 1 : (pI + mI));
+    rDx = (i === 1) ? dx : (aS*dx + (1-aS)*rDx);
+    out[i] = { pI, mI, adx: rDx };
+  }
+  return out;
+}
+
+function calcAutobotSignals(bars){
+  if(bars.length < 30) return [];
+  const eF = calcEMA(bars, 9);
+  const eS = calcEMA(bars, 21);
+  const dmi = calcDMI(bars, 12, 4);
+  const sens = 20;
+  const sigs = [];
+  let lastIdx = -99;
+  for(let i = sens + 2; i < bars.length; i++){
+    if(i - lastIdx < 3) continue;
+    let hh = bars[i-1].high, ll = bars[i-1].low;
+    let hhP = bars[i-2].high, llP = bars[i-2].low;
+    for(let k = 1; k <= sens; k++){
+      if(bars[i-k].high > hh) hh = bars[i-k].high;
+      if(bars[i-k].low  < ll) ll = bars[i-k].low;
+      if(bars[i-1-k].high > hhP) hhP = bars[i-1-k].high;
+      if(bars[i-1-k].low  < llP) llP = bars[i-1-k].low;
+    }
+    const rawBuy  = (eF[i].value > eS[i].value) && (bars[i].close > hh) && !(bars[i-1].close > hhP);
+    const rawSell = (eF[i].value < eS[i].value) && (bars[i].close < ll) && !(bars[i-1].close < llP);
+    const okBuy  = rawBuy  && dmi[i].adx >= 20 && dmi[i].pI > dmi[i].mI;
+    const okSell = rawSell && dmi[i].adx >= 20 && dmi[i].mI > dmi[i].pI;
+    if(okBuy || okSell){
+      const ev = okBuy ? 'BUY' : 'SELL';
+      const c = bars[i].close;
+      const sgn = okBuy ? 1 : -1;
+      sigs.push({
+        time: bars[i].time,
+        event: ev,
+        symbol: curSource === 'mt5' ? 'XAUUSD' : 'PAXGUSDT',
+        timeframe: curTF,
+        entry: Number(c.toFixed(2)),
+        sl: Number((c - sgn * 10).toFixed(2)),
+        tp1: Number((c + sgn * 5).toFixed(2)),
+        tp2: Number((c + sgn * 10).toFixed(2)),
+        tp3: Number((c + sgn * 15).toFixed(2)),
+        adx: Number(dmi[i].adx.toFixed(1)),
+        note: 'Nến thường · ADX ' + dmi[i].adx.toFixed(1)
+      });
+      lastIdx = i;
+    }
+  }
+  return sigs;
+}
+
+function renderSigBar(s){
+  if(!s) return;
+  document.getElementById('sigBar').innerHTML =
+    '<div><b>' + (s.event==='BUY'?'🟢 MUA ':'🔴 BÁN ') + (s.symbol||'XAUUSD') + ' M' + (s.timeframe||curTF) + '</b> <span class="muted">' + (s.note||'') + '</span></div>' +
+    '<div class="lvls">' +
+      '<span class="chip entry">Entry: ' + s.entry + '</span>' +
+      '<span class="chip sl">SL: ' + (s.sl??'—') + '</span>' +
+      '<span class="chip tp">TP1: ' + (s.tp1??'—') + '</span>' +
+      '<span class="chip tp">TP2: ' + (s.tp2??'—') + '</span>' +
+      '<span class="chip tp">TP3: ' + (s.tp3??'—') + '</span>' +
+    '</div>';
+}
+
 function updateOverlays(){
   if(showEMA && lastCandles.length){
     emaFast.setData(calcEMA(lastCandles, 9));
     emaSlow.setData(calcEMA(lastCandles, 21));
   } else {
     emaFast.setData([]); emaSlow.setData([]);
+  }
+  if(showInd && lastCandles.length){
+    const sigs = calcAutobotSignals(lastCandles);
+    candleSeries.setMarkers(sigs.map(s => ({
+      time: s.time,
+      position: s.event === 'BUY' ? 'belowBar' : 'aboveBar',
+      color: s.event === 'BUY' ? '#22c55e' : '#ef4444',
+      shape: s.event === 'BUY' ? 'arrowUp' : 'arrowDown',
+      text: s.event === 'BUY' ? 'MUA' : 'BÁN'
+    })));
+    const active = extSignal || (sigs.length ? sigs[sigs.length - 1] : null);
+    if(active){
+      latestSignal = active;
+      drawLevels(active);
+      renderSigBar(active);
+    }
+  } else {
+    candleSeries.setMarkers([]);
+    if(extSignal){ latestSignal = extSignal; drawLevels(extSignal); renderSigBar(extSignal); }
   }
 }
 function updateHeader(b){
@@ -368,6 +470,13 @@ function toggleEMA(){
   b.textContent = (showEMA ? '✓ ' : '') + 'EMA 9/21';
   updateOverlays();
 }
+function toggleInd(){
+  showInd = !showInd;
+  const b = document.getElementById('btnInd');
+  b.classList.toggle('on', showInd);
+  b.textContent = (showInd ? '✓ ' : '') + 'AUTOBOT PRIME';
+  updateOverlays();
+}
 function toggleLevels(){
   showLevels = !showLevels;
   const b = document.getElementById('btnLvl');
@@ -381,17 +490,10 @@ async function loadSig(){
     const d = await r.json();
     const s = d.signal;
     if(!s) return;
+    extSignal = s;
     latestSignal = s;
     drawLevels(s);
-    document.getElementById('sigBar').innerHTML =
-      '<div><b>' + s.event + ' ' + s.symbol + ' M' + s.timeframe + '</b> <span class="muted">' + (s.note||'') + '</span></div>' +
-      '<div class="lvls">' +
-        '<span class="chip entry">Entry: ' + s.entry + '</span>' +
-        '<span class="chip sl">SL: ' + (s.sl??'—') + '</span>' +
-        '<span class="chip tp">TP1: ' + (s.tp1??'—') + '</span>' +
-        '<span class="chip tp">TP2: ' + (s.tp2??'—') + '</span>' +
-        '<span class="chip tp">TP3: ' + (s.tp3??'—') + '</span>' +
-      '</div>';
+    renderSigBar(s);
   }catch(e){}
 }
 loadFeed(curTF);
