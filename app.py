@@ -419,13 +419,31 @@ function getSessionVN(){
 }
 
 function calcAutobotSignals(bars){
-  if(bars.length < 30) return [];
-  const eF = calcEMA(bars, 9), eS = calcEMA(bars, 21);
-  const dmi = calcDMI(bars, 12, 4);
+  if(bars.length < 40) return [];
+  const eF = calcEMA(bars, 9), eS = calcEMA(bars, 21), eTrend = calcEMA(bars, 55);
+  const dmi = calcDMI(bars, 20, 4);
   const sens = 20, sigs = [];
-  let lastIdx = -99;
+  let lastIdx = -99, lastSlIdx = -99, lastSlDir = 0;
+
+  // Compute running ATR array for realistic filtering
+  const atrArr = new Array(bars.length).fill(2);
+  let rAtr = Math.max(bars[0].high - bars[0].low, 0.1);
+  const aAtr = 1 / 14;
+  for(let i = 1; i < bars.length; i++){
+    const tr = Math.max(bars[i].high - bars[i].low, Math.abs(bars[i].high - bars[i-1].close), Math.abs(bars[i].low - bars[i-1].close));
+    rAtr = aAtr * tr + (1 - aAtr) * rAtr;
+    atrArr[i] = Math.max(rAtr, 0.1);
+  }
+
   for(let i = sens + 2; i < bars.length; i++){
-    if(i - lastIdx < 3) continue;
+    if(i - lastIdx < 8) continue;
+    const b = bars[i], rng = Math.max(b.high - b.low, 0.01);
+    const bodyR = Math.abs(b.close - b.open) / rng;
+    const upWick = (b.high - Math.max(b.open, b.close)) / rng;
+    const loWick = (Math.min(b.open, b.close) - b.low) / rng;
+    const atr = atrArr[i];
+    const emaDist = (b.close - eS[i].value) / atr;
+
     let hh = bars[i-1].high, ll = bars[i-1].low, hhP = bars[i-2].high, llP = bars[i-2].low;
     for(let k = 1; k <= sens; k++){
       if(bars[i-k].high > hh) hh = bars[i-k].high;
@@ -433,23 +451,40 @@ function calcAutobotSignals(bars){
       if(bars[i-1-k].high > hhP) hhP = bars[i-1-k].high;
       if(bars[i-1-k].low < llP) llP = bars[i-1-k].low;
     }
-    const rawBuy  = (eF[i].value > eS[i].value) && (bars[i].close > hh) && !(bars[i-1].close > hhP);
-    const rawSell = (eF[i].value < eS[i].value) && (bars[i].close < ll) && !(bars[i-1].close < llP);
-    const okBuy  = rawBuy  && dmi[i].adx >= 20 && dmi[i].pI > dmi[i].mI;
-    const okSell = rawSell && dmi[i].adx >= 20 && dmi[i].mI > dmi[i].pI;
+
+    // Chốt chặn chống SL trên nến thường (theo kiểm chứng backtest 2026)
+    const rawBuy  = (eF[i].value > eS[i].value) && (b.close > hh) && !(bars[i-1].close > hhP);
+    const rawSell = (eF[i].value < eS[i].value) && (b.close < ll) && !(bars[i-1].close < llP);
+    const trendBuy  = b.close > eTrend[i].value && eS[i].value >= eTrend[i].value;
+    const trendSell = b.close < eTrend[i].value && eS[i].value <= eTrend[i].value;
+    const bodyOk = bodyR >= 0.40 && bodyR <= 0.85;
+
+    const okBuy  = rawBuy  && trendBuy  && dmi[i].adx >= 25 && dmi[i].pI > dmi[i].mI && bodyOk && upWick < 0.45 && emaDist <= 2.8 && !(lastSlDir === 1 && (i - lastSlIdx) <= 20);
+    const okSell = rawSell && trendSell && dmi[i].adx >= 25 && dmi[i].mI > dmi[i].pI && bodyOk && loWick < 0.45 && emaDist >= -2.8 && !(lastSlDir === -1 && (i - lastSlIdx) <= 20);
+
     if(okBuy || okSell){
-      const ev = okBuy ? 'BUY' : 'SELL', c = bars[i].close, sgn = okBuy ? 1 : -1;
+      const ev = okBuy ? 'BUY' : 'SELL', c = b.close, sgn = okBuy ? 1 : -1;
+      const sl = c - sgn * 10, tp1 = c + sgn * 5, tp2 = c + sgn * 10, tp3 = c + sgn * 15;
+      // Kiểm tra kết quả thực tế (TP1 trước hay SL trước) trên các nến sau
+      let outcome = 'OPEN';
+      for(let j = i + 1; j < bars.length; j++){
+        const hitSL = okBuy ? bars[j].low <= sl : bars[j].high >= sl;
+        const hitT1 = okBuy ? bars[j].high >= tp1 : bars[j].low <= tp1;
+        if(hitSL){ outcome = 'SL'; lastSlIdx = j; lastSlDir = sgn; break; }
+        if(hitT1){ outcome = 'TP1'; break; }
+      }
       sigs.push({
-        time: bars[i].time, event: ev,
+        time: b.time, event: ev,
         symbol: curSource === 'mt5' ? 'XAUUSD' : 'PAXGUSDT',
         timeframe: curTF,
         entry: Number(c.toFixed(2)),
-        sl: Number((c - sgn * 10).toFixed(2)),
-        tp1: Number((c + sgn * 5).toFixed(2)),
-        tp2: Number((c + sgn * 10).toFixed(2)),
-        tp3: Number((c + sgn * 15).toFixed(2)),
+        sl: Number(sl.toFixed(2)),
+        tp1: Number(tp1.toFixed(2)),
+        tp2: Number(tp2.toFixed(2)),
+        tp3: Number(tp3.toFixed(2)),
         adx: Number(dmi[i].adx.toFixed(1)),
-        note: 'Nến thường · ADX ' + dmi[i].adx.toFixed(1)
+        outcome,
+        note: 'Lọc chặt · ADX ' + dmi[i].adx.toFixed(1) + ' · ' + outcome
       });
       lastIdx = i;
     }
@@ -536,10 +571,14 @@ function updateUIStats(ktrObj){
   }
   const buys = allSigs.filter(s => s.event==='BUY').length;
   const sells = allSigs.filter(s => s.event==='SELL').length;
+  const wins = allSigs.filter(s => s.outcome==='TP1').length;
+  const losses = allSigs.filter(s => s.outcome==='SL').length;
+  const wrTxt = (wins + losses) > 0 ? Math.round(wins * 100 / (wins + losses)) + '% (' + wins + ' TP1 / ' + losses + ' SL)' : 'Chưa đủ lệnh đóng';
   document.getElementById('ovStats').innerHTML =
     '<div class="row"><span>Tổng tín hiệu (' + lastCandles.length + ' nến)</span><b>' + allSigs.length + '</b></div>' +
     '<div class="row"><span style="color:#4ade80">Tín hiệu MUA</span><b>' + buys + '</b></div>' +
-    '<div class="row"><span style="color:#f87171">Tín hiệu BÁN</span><b>' + sells + '</b></div>';
+    '<div class="row"><span style="color:#f87171">Tín hiệu BÁN</span><b>' + sells + '</b></div>' +
+    '<div class="row"><span>Winrate TP1 thực tế</span><b style="color:var(--gold)">' + wrTxt + '</b></div>';
 
   if(latestSignal){
     const s = latestSignal;
@@ -588,7 +627,7 @@ function updateOverlays(){
       position: s.event === 'BUY' ? 'belowBar' : 'aboveBar',
       color: s.event === 'BUY' ? '#22c55e' : '#ef4444',
       shape: s.event === 'BUY' ? 'arrowUp' : 'arrowDown',
-      text: s.event === 'BUY' ? 'MUA' : 'BÁN'
+      text: (s.event === 'BUY' ? 'MUA' : 'BÁN') + (s.outcome && s.outcome !== 'OPEN' ? '·' + s.outcome : '')
     })));
     const active = extSignal || (allSigs.length ? allSigs[allSigs.length - 1] : null);
     if(active){ latestSignal = active; drawSignalLevels(active); }
